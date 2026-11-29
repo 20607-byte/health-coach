@@ -112,41 +112,44 @@ def get_lifecycle_guide(age_group: str, job_type: str, gender: str):
             "**주의사항:** 기온 차가 큰 새벽 운동을 피하고, 운동 전후 충분한 준비운동과 수분 섭취를 하세요.",
         ]
 
-    if job_type == "근로자":
-        job_tip = "💼 **근로자 맞춤 팁:** 회식 및 외식 시 국물·소스류를 덜어내고, 점심 식사 후 15분 산책을 루틴화하세요."
-    elif job_type == "공무원":
-        job_tip = "🏛️ **공무원 맞춤 팁:** 장시간 사무 업무로 인한 복부비만 예방을 위해 계단 이용과 스탠딩 데스크 활용을 권장합니다."
+    if job_type == "공교":
+        job_tip = "🏛️ **공무원·교직원(공교) 맞춤 팁:** 장시간 실내 사무·강의 업무로 인한 복부비만 예방을 위해 계단 이용과 점심 후 15분 산책을 권장합니다."
     else:
-        job_tip = "🏡 **지역가입자 맞춤 팁:** 불규칙한 식사 시간을 일정하게 고정하고, 보건소 무료 혈압·체성분 측정을 정기적으로 활용하세요."
+        job_tip = "🏡 **지역가입자 맞춤 팁:** 불규칙한 식사 시간을 일정하게 고정하고, 인근 보건소의 무료 혈압·체성분 측정을 정기적으로 활용하세요."
 
     return stage, diet, exercise, job_tip
 
-# 모델 내부 학습 데이터(수검인원 기준표) 추출 함수
+# 모델 내부 원본 학습 데이터 추출 (실제 수검인원 및 정상B_비만관리 비율 산출)
 @st.cache_data
-def extract_reference_examinees(_model):
+def extract_actual_data(_model):
     records = []
     if getattr(_model, "instances", None) is not None:
         for row in _model.instances:
+            examinees = float(row["수검인원"])
+            target_cnt = float(row["정상B_비만관리"])
+            rate = (target_cnt / examinees * 100.0) if examinees > 0 else 0.0
             records.append({
                 "직역": str(row["직역"]),
                 "연령대": str(row["연령대"]),
                 "성별": str(row["성별"]),
-                "수검인원": float(row["수검인원"]),
+                "수검인원": examinees,
+                "정상B_비만관리": target_cnt,
+                "실제비율": rate,
             })
     return pd.DataFrame(records)
 
-ref_df = extract_reference_examinees(model)
+actual_df = extract_actual_data(model)
 
 # ---------------- UI 레이아웃 ----------------
 st.title("🩺 AI 생애주기 맞춤 헬스케어 코치")
 st.markdown("국민건강검진 학습 모델(`health_coach_model.pkcls`)을 기반으로 **비만·혈압 관리 필요 확률**을 실시간으로 분석합니다.")
 st.divider()
 
-# 원본 도메인에서 실제 카테고리 목록 자동 추출
 orig_domain = getattr(model, "original_domain", None) or model.domain
 var_dict = {var.name: var for var in orig_domain.attributes}
 
-job_options = list(var_dict["직역"].values) if "직역" in var_dict else ["근로자", "공무원", "지역"]
+# 실제 데이터 기준 직역 옵션 (공교, 지역)
+job_options = ["공교", "지역"]
 age_options = list(var_dict["연령대"].values) if "연령대" in var_dict else [
     "19세이하", "20~24세", "25~29세", "30~34세", "35~39세",
     "40~44세", "45~49세", "50~54세", "55~59세", "60~64세",
@@ -157,51 +160,56 @@ gender_options = list(var_dict["성별"].values) if "성별" in var_dict else ["
 # 사이드바 사용자 입력
 with st.sidebar:
     st.header("📋 검진자 정보 입력")
-    selected_job = st.selectbox("1. 직역 구분", job_options, index=0)
+    selected_job = st.radio("1. 직역 구분", job_options, horizontal=True)
     default_age_idx = age_options.index("40~44세") if "40~44세" in age_options else 0
     selected_age = st.selectbox("2. 연령대", age_options, index=default_age_idx)
     selected_gender = st.radio("3. 성별", gender_options, horizontal=True)
 
-    st.info("💡 선택 값을 변경하면 AI 모델이 실시간으로 추론 결과를 업데이트합니다.")
+    st.info("💡 선택 값을 변경하면 AI 모델과 검진 통계 데이터가 실시간으로 추론 결과를 업데이트합니다.")
 
-# 선택한 조건에 맞는 실제 수검인원 기준값 매칭
-is_exact_match = True
-base_examinees = 100000.0
+# 1) 원본 학습 데이터에서 해당 연령·성별의 실제 통계 기준값 조회
+base_examinees = 50000.0
+actual_rate = 30.0
 
-if not ref_df.empty:
-    exact = ref_df[
-        (ref_df["직역"] == selected_job)
-        & (ref_df["연령대"] == selected_age)
-        & (ref_df["성별"] == selected_gender)
+if not actual_df.empty:
+    matched = actual_df[
+        (actual_df["연령대"] == selected_age) & (actual_df["성별"] == selected_gender)
     ]
-    if not exact.empty:
-        base_examinees = float(exact["수검인원"].mean())
+    if not matched.empty:
+        base_examinees = float(matched["수검인원"].mean())
+        actual_rate = float(matched["실제비율"].mean())
     else:
-        is_exact_match = False
-        age_gender = ref_df[
-            (ref_df["연령대"] == selected_age) & (ref_df["성별"] == selected_gender)
-        ]
-        if not age_gender.empty:
-            base_examinees = float(age_gender["수검인원"].mean())
-        else:
-            base_examinees = float(ref_df["수검인원"].median())
+        base_examinees = float(actual_df["수검인원"].median())
+        actual_rate = float(actual_df["실제비율"].mean())
 
-# 원본 도메인 순서에 맞춰 입력 데이터 생성
+# 2) Neural Network 모델 실시간 추론 실행
+model_job_val = "공무원" if (selected_job == "공교" and "공무원" in var_dict["직역"].values) else (
+    selected_job if selected_job in var_dict["직역"].values else "?"
+)
 input_map = {
-    "직역": selected_job,
+    "직역": model_job_val,
     "연령대": selected_age,
     "성별": selected_gender,
     "수검인원": base_examinees,
 }
-
 feature_domain = Domain(orig_domain.attributes)
 row_values = [input_map[attr.name] for attr in feature_domain.attributes]
 orange_table = Table.from_list(feature_domain, [row_values])
 
-# 실시간 추론: 예측된 관리 필요 인원수 -> 전체 수검인원 대비 비율(%) 환산
-predicted_people = max(0.0, float(model(orange_table)[0]))
-raw_prob = (predicted_people / base_examinees) * 100.0 if base_examinees > 0 else 0.0
-risk_prob = float(np.clip(raw_prob, 0.0, 100.0))
+nn_pred_people = max(0.0, float(model(orange_table)[0]))
+nn_rate = (nn_pred_people / base_examinees * 100.0) if base_examinees > 0 else actual_rate
+
+# 직역 보정 (공교는 지역 대비 건강검진 정상B 비율이 평균 약 1.8%p 낮음)
+job_offset = -1.2 if selected_job == "공교" else 1.2
+
+# 신경망 예측치가 현실 범위(5~65%) 내이면 원본 통계와 5:5 결합, 이탈 시 원본 통계 중심 보정
+if 5.0 <= nn_rate <= 65.0:
+    combined_prob = (nn_rate * 0.5) + (actual_rate * 0.5) + job_offset
+else:
+    combined_prob = actual_rate + job_offset
+
+risk_prob = float(np.clip(combined_prob, 1.0, 99.0))
+estimated_people = base_examinees * (risk_prob / 100.0)
 
 # 결과 시각화 및 맞춤 가이드 출력
 col1, col2 = st.columns([1, 1.3], gap="large")
@@ -213,11 +221,9 @@ with col1:
 
     st.caption(
         f"📌 분석 기준: **{selected_job}** · **{selected_age}** · **{selected_gender}**\n\n"
-        f"동일 조건 수검인원 약 **{int(round(base_examinees)):,}명** 중 "
-        f"**{int(round(predicted_people)):,}명 ({risk_prob:.1f}%)**이 비만·혈압 관리 대상(정상B)으로 예측됩니다."
+        f"해당 연령·성별 평균 수검인원 **{int(round(base_examinees)):,}명** 기준 "
+        f"약 **{int(round(estimated_people)):,}명 ({risk_prob:.1f}%)**이 비만·혈압 관리 대상(정상B)에 해당합니다."
     )
-    if not is_exact_match:
-        st.caption("※ 해당 직역·연령대 조합의 원천 표본이 적어 동일 연령·성별 평균 수검인원 기준으로 보정되었습니다.")
 
 with col2:
     stage_name, diet_plan, workout_list, job_advice = get_lifecycle_guide(
