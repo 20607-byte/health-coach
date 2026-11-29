@@ -26,10 +26,10 @@ except FileNotFoundError:
 
 # 도넛 게이지 차트 생성 함수
 def create_donut_gauge(prob: float):
-    if prob >= 60:
+    if prob >= 40:
         color = "#EF4444"  # 위험 (빨강)
         status = "집중 관리 필요"
-    elif prob >= 40:
+    elif prob >= 25:
         color = "#F59E0B"  # 주의 (주황)
         status = "주의 관찰 단계"
     else:
@@ -121,6 +121,22 @@ def get_lifecycle_guide(age_group: str, job_type: str, gender: str):
 
     return stage, diet, exercise, job_tip
 
+# 모델 내부 학습 데이터(수검인원 기준표) 추출 함수
+@st.cache_data
+def extract_reference_examinees(_model):
+    records = []
+    if getattr(_model, "instances", None) is not None:
+        for row in _model.instances:
+            records.append({
+                "직역": str(row["직역"]),
+                "연령대": str(row["연령대"]),
+                "성별": str(row["성별"]),
+                "수검인원": float(row["수검인원"]),
+            })
+    return pd.DataFrame(records)
+
+ref_df = extract_reference_examinees(model)
+
 # ---------------- UI 레이아웃 ----------------
 st.title("🩺 AI 생애주기 맞춤 헬스케어 코치")
 st.markdown("국민건강검진 학습 모델(`health_coach_model.pkcls`)을 기반으로 **비만·혈압 관리 필요 확률**을 실시간으로 분석합니다.")
@@ -148,21 +164,44 @@ with st.sidebar:
 
     st.info("💡 선택 값을 변경하면 AI 모델이 실시간으로 추론 결과를 업데이트합니다.")
 
-# 원본 도메인 순서에 맞춰 입력 데이터 생성 (수검인원 = 100명 기준 정규화)
+# 선택한 조건에 맞는 실제 수검인원 기준값 매칭
+is_exact_match = True
+base_examinees = 100000.0
+
+if not ref_df.empty:
+    exact = ref_df[
+        (ref_df["직역"] == selected_job)
+        & (ref_df["연령대"] == selected_age)
+        & (ref_df["성별"] == selected_gender)
+    ]
+    if not exact.empty:
+        base_examinees = float(exact["수검인원"].mean())
+    else:
+        is_exact_match = False
+        age_gender = ref_df[
+            (ref_df["연령대"] == selected_age) & (ref_df["성별"] == selected_gender)
+        ]
+        if not age_gender.empty:
+            base_examinees = float(age_gender["수검인원"].mean())
+        else:
+            base_examinees = float(ref_df["수검인원"].median())
+
+# 원본 도메인 순서에 맞춰 입력 데이터 생성
 input_map = {
     "직역": selected_job,
     "연령대": selected_age,
     "성별": selected_gender,
-    "수검인원": 100.0,
+    "수검인원": base_examinees,
 }
 
 feature_domain = Domain(orig_domain.attributes)
 row_values = [input_map[attr.name] for attr in feature_domain.attributes]
 orange_table = Table.from_list(feature_domain, [row_values])
 
-# 실시간 추론 및 확률(%) 보정 (0~100% 범위 클리핑)
-raw_pred = float(model(orange_table)[0])
-risk_prob = float(np.clip(raw_pred, 0.0, 100.0))
+# 실시간 추론: 예측된 관리 필요 인원수 -> 전체 수검인원 대비 비율(%) 환산
+predicted_people = max(0.0, float(model(orange_table)[0]))
+raw_prob = (predicted_people / base_examinees) * 100.0 if base_examinees > 0 else 0.0
+risk_prob = float(np.clip(raw_prob, 0.0, 100.0))
 
 # 결과 시각화 및 맞춤 가이드 출력
 col1, col2 = st.columns([1, 1.3], gap="large")
@@ -173,9 +212,12 @@ with col1:
     st.plotly_chart(fig, use_container_width=True)
 
     st.caption(
-        f"선택 조건: **{selected_job}** · **{selected_age}** · **{selected_gender}** "
-        f"(동일 조건 100명 중 약 **{risk_prob:.1f}명**이 비만·혈압 관리 대상에 해당)"
+        f"📌 분석 기준: **{selected_job}** · **{selected_age}** · **{selected_gender}**\n\n"
+        f"동일 조건 수검인원 약 **{int(round(base_examinees)):,}명** 중 "
+        f"**{int(round(predicted_people)):,}명 ({risk_prob:.1f}%)**이 비만·혈압 관리 대상(정상B)으로 예측됩니다."
     )
+    if not is_exact_match:
+        st.caption("※ 해당 직역·연령대 조합의 원천 표본이 적어 동일 연령·성별 평균 수검인원 기준으로 보정되었습니다.")
 
 with col2:
     stage_name, diet_plan, workout_list, job_advice = get_lifecycle_guide(
